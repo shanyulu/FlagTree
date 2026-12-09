@@ -29,35 +29,50 @@ from triton._flagtree_backend import FLAGTREE_BACKEND
 import triton.language as tl
 from triton.language.core import builtin, base_type, base_value, constexpr as tl_constexpr, tensor
 from triton.experimental.tle.language.gpu import buffered_tensor
+from triton.experimental.tle.language.gpu import semantic as gpu_semantic
 
 if TYPE_CHECKING:
     from .. import TLESemantic
 
 
 def _tle_raw_call_eager_mode(func, args, output_indices, hint, smem, _semantic, _generator):
+    tile_builder = None
+    if smem and FLAGTREE_BACKEND in ("hcu", "iluvatar") and gpu_semantic.COMMON_IR_ENABLED:
+        tile_builder = _semantic.builder
+    values = [_semantic.to_tensor(arg) if isinstance(arg, tl_constexpr) else arg for arg in args]
+    # Raw calls hand native memref descriptors to the LLVM function, so a
+    # CommonIR tile buffer must be bridged back to a memdesc first.
+    handles = [
+        gpu_semantic.get_memdesc(value, _semantic)
+        if tile_builder is not None and isinstance(value, buffered_tensor) else value.handle for value in values
+    ]
     context = _semantic.builder.get_context()
     llvm = func.make_llvm(context)
     extern_func_name = getattr(func, "lowered_func_name", None) or getattr(func, "extern_func_name", None) or ""
-    handles = [(_semantic.to_tensor(arg) if isinstance(arg, tl_constexpr) else arg).handle for arg in args]
     alias_indices = output_indices
     if alias_indices is None:
         alias_indices = _semantic.builder.compute_alias_operand_indices(llvm, handles, extern_func_name)
     dsl_region_op = func.create_region_by_llvm(_semantic.builder, llvm, handles, alias_indices, hint, extern_func_name)
+
     aliased_args = [args[idx] for idx in alias_indices]
     results = dsl_region_op.get_results()
     if len(results) == 0:
         return None
     if smem:
-        buffer_tensors = [
-            buffered_tensor(
+        buffer_tensors = []
+        for result, aliased in zip(results, aliased_args):
+            if tile_builder is not None:
+                result = tile_builder.create_tile_buffer_from_memdesc(aliased.type.to_ir(tile_builder), result)
+            buffer = buffered_tensor(
                 result,
                 aliased.dtype,
                 aliased.shape,
                 aliased.type.storage,
                 aliased.type.layout,
                 aliased.type.semantic,
-            ) for result, aliased in zip(results, aliased_args)
-        ]
+                alloc_shape=aliased.type.alloc_shape if tile_builder is not None else None,
+            )
+            buffer_tensors.append(buffer)
         if len(buffer_tensors) == 1:
             return buffer_tensors[0]
         return tl.tuple(buffer_tensors)
