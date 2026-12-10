@@ -486,8 +486,10 @@ def make_launcher(constants, signature, metadata):
     import os
     workspace_size = int(metadata.workspace_size) \
                           if hasattr(metadata, 'workspace_size') else -1
-    lock_init_value = int(metadata.lock_init_value) \
-                          if hasattr(metadata, 'lock_init_value') else 0
+    # The compiler publishes "lock_init_val"; older metadata used the longer
+    # spelling, so prefer the real key and keep the fallback.
+    lock_init_value = int(getattr(metadata, 'lock_init_val',
+                                  getattr(metadata, 'lock_init_value', 0)))
     lock_num = int(metadata.lock_num) \
                           if hasattr(metadata, 'lock_num') else -1
     bs_task_type = metadata.bs_task_type if hasattr(metadata, 'bs_task_type') else 0
@@ -827,6 +829,54 @@ extern "C" {
     ret = rtKernelLaunchWithFlagV2(func, blockNum, &argsInfo, NULL, stream, 0, &cfgInfo);
 """
 
+    needs_owner = workspace_size > 0 or lock_num > 0
+    workspace_code, workspace_pointer, workspace_retire = (
+        get_backend_func("workspace_support") if needs_owner else ("", "nullptr", ""))
+    owner_path = bool(workspace_retire)
+    # Deferring submission is only safe when the backend hands the scratch
+    # blocks to an owner that retire()s them after the kernel. MindSpore's
+    # MemBlocks are plain locals of this launcher, so an owner launch must run
+    # inline and drain the stream before they go out of scope.
+    defer_submission = enable_taskqueue and (not needs_owner or owner_path)
+    # Only deferred submission needs the allocator event that keeps a cached
+    # block from being recycled before the queued kernel runs.
+    async_owner = "true" if defer_submission else "false"
+    lock_outside = owner_path and lock_num > 0
+    # Only retire the owner that was actually constructed above.
+    retire_calls = workspace_retire if workspace_size > 0 else ""
+    if lock_outside:
+        retire_calls += "\n    ret = sync_block_lock->retire(ret);"
+    direct_launch_status = "ret = rtStreamSynchronize(stream);"
+    if owner_path:
+        # Direct launch has no release thread, so the stream must be drained
+        # before the owner is destroyed. Graph capture forbids a host wait and
+        # ACL rejects it with ACL_ERROR_RT_STREAM_CAPTURED; that rejection is
+        # expected during capture and must not surface as a launch failure.
+        # Any other status leaves completion unproven: protect the cached
+        # blocks before raising so the allocator cannot recycle them.
+        protect_calls = ""
+        if workspace_size > 0:
+            protect_calls += "      workspace->protect_pending_use();\n"
+        if lock_outside:
+            protect_calls += "      sync_block_lock->protect_pending_use();\n"
+        direct_launch_status = f"""
+    if (ret == RT_ERROR_NONE) {{
+      ret = rtStreamSynchronize(stream);
+    }}
+    if (ret != RT_ERROR_NONE && ret != ACL_ERROR_RT_STREAM_CAPTURED) {{
+{protect_calls}      PyErr_Format(PyExc_RuntimeError, "Triton workspace launch failed with status %d", static_cast<int>(ret));
+    }}
+"""
+    lock_size_decl = "" if lock_outside else f"uint64_t syncBlockLockSize = {lock_num} * sizeof(int64_t);"
+    lock_allocate = "" if lock_outside else get_backend_func(
+        "allocate_sync_block_lock", "syncBlockLockSize", "stream", async_owner)
+    # The owner path allocates the lock next to the workspace, outside the
+    # handler, so the shared owner is captured (and retired) with the kernel.
+    lock_allocate_outer = (
+        get_backend_func("allocate_sync_block_lock", "syncBlockLockSize", "stream", async_owner)
+        if lock_outside else "")
+    sync_lock_decl = "" if lock_outside else "void *syncBlockLock_ptr = NULL;"
+
     precompile_headers = f"""
 #include "precompiled.h"
 """
@@ -844,6 +894,7 @@ extern "C" {
 {cpp_msprof_extern}
 
 {cpp_device_pointer}
+{workspace_code}
 
 // FlagPrism: append the optional debugger pointer to the generated launch ABI.
 static void _launch(const char* kernelName, const void* func, rtStream_t stream, int gridX, int gridY, int gridZ, std::vector<std::vector<int64_t>> &tensorShapes, std::vector<int> &tensorKinds{', ' + arg_decls if len(signature) > 0 else ''}{debug_abi.launch_declaration}) {{
@@ -853,16 +904,46 @@ static void _launch(const char* kernelName, const void* func, rtStream_t stream,
   std::string name = "";
   name.append(kernelName);
   void *workspace_addr_ptr = NULL;
-  uint32_t blockNum4Workspace = gridX * gridY * gridZ;
+  // Widen the grid volume before multiplying. A caller can pass dimensions
+  // whose 32-bit product wraps, which would silently under-size the workspace
+  // while the kernel keeps addressing the full grid. Reject a shape that is
+  // not a positive, representable block count instead of truncating it.
+  // Check with division instead of comparing the product, so that the
+  // 64-bit intermediate cannot wrap for very large (already invalid) grids.
+  const uint64_t gx = static_cast<uint64_t>(gridX);
+  const uint64_t gy = static_cast<uint64_t>(gridY);
+  const uint64_t gz = static_cast<uint64_t>(gridZ);
+  const bool grid_ok = gridX > 0 && gridY > 0 && gridZ > 0 &&
+      gx <= UINT32_MAX / gy && (gx * gy) <= UINT32_MAX / gz;
+  if (!grid_ok) {{
+    PyErr_Format(PyExc_ValueError,
+                 "Triton grid %d x %d x %d is not a valid launch shape",
+                 gridX, gridY, gridZ);
+    return;
+  }}
+  const uint64_t blockNum4Workspace = gx * gy * gz;
   {get_backend_func("pre_launch", True)}
   {f'''
-  // Widen before multiplication to avoid wrapping workspace sizes at 4 GiB.
+  // Single-precision workspace sizes are widened before multiplying, and the
+  // product is bounded so the allocation can never wrap past INT64_MAX.
   uint64_t totalWorkSpaceSize = static_cast<uint64_t>({workspace_size}) * blockNum4Workspace;
-  {get_backend_func("allocate_memory", "totalWorkSpaceSize", "stream")}
+  if (blockNum4Workspace > (static_cast<uint64_t>(INT64_MAX - 32) /
+                            static_cast<uint64_t>({workspace_size}))) {{
+    PyErr_Format(PyExc_ValueError,
+                 "Triton workspace of %llu bytes x %llu blocks overflows",
+                 static_cast<unsigned long long>({workspace_size}),
+                 static_cast<unsigned long long>(blockNum4Workspace));
+    return;
+  }}
+  {get_backend_func("allocate_memory", "totalWorkSpaceSize", "stream", async_owner)}
   ''' if workspace_size > 0 else ''}
-  {'auto launch_call = [=]() -> rtError_t' if enable_taskqueue else ''} {{
+  {f'''
+  uint64_t syncBlockLockSize = {lock_num} * sizeof(int64_t);
+  {lock_allocate_outer}
+  ''' if lock_outside else ''}
+  {'auto launch_call = [=]() -> rtError_t' if defer_submission else ''} {{
     {get_backend_func("pre_launch", False)}
-    uint32_t blockNum = gridX * gridY * gridZ;
+    uint32_t blockNum = static_cast<uint32_t>(blockNum4Workspace);
 
     #ifdef ENABLE_GRID_WARN_PRINT
       static bool warned = false;
@@ -879,15 +960,15 @@ static void _launch(const char* kernelName, const void* func, rtStream_t stream,
     {'cce::internal::DebugTunnelData *DTData = cce::internal::DebugTunnel::Open(blockNum);' if enable_device_print else ''}
     rtError_t ret = RT_ERROR_NONE;
     {'void *ffts_addr = NULL; uint32_t ffts_len; ret = rtGetC2cCtrlAddr((uint64_t*)&ffts_addr, &ffts_len);' if target_support_ffts else ''}
-    {'if (ret != RT_ERROR_NONE) return ret;' if (target_support_ffts and enable_taskqueue) else 'if (ret != RT_ERROR_NONE) return;' if (target_support_ffts and (not enable_taskqueue)) else ''}
+    {'if (ret != RT_ERROR_NONE) return ret;' if (target_support_ffts and defer_submission) else 'if (ret != RT_ERROR_NONE) return;' if (target_support_ffts and (not defer_submission)) else ''}
     // stub argument for workspace
-    void *syncBlockLock_ptr = NULL;
+    {sync_lock_decl}
     uint16_t ModuleId = 0;
     {f'''
-    uint64_t syncBlockLockSize = {lock_num} * sizeof(int64_t);
-    {get_backend_func("allocate_sync_block_lock", "syncBlockLockSize", "stream")}
+    {lock_size_decl}
+    {lock_allocate}
     if (!syncBlockLock_ptr) {{
-      {alloc_success_code if enable_taskqueue else sync_lock_fail_code}
+      {alloc_success_code if defer_submission else sync_lock_fail_code}
     }}
     std::vector<int64_t> lockInitData({lock_num}, {lock_init_value});
     ret = rtMemcpy(
@@ -896,10 +977,10 @@ static void _launch(const char* kernelName, const void* func, rtStream_t stream,
         RT_MEMCPY_HOST_TO_DEVICE
     );
     if (ret != RT_ERROR_NONE) {{
-      return {'ret' if enable_taskqueue else ''};
+      return {'ret' if defer_submission else ''};
     }}
     ''' if lock_num > 0 else ''}
-    {'if (ret != RT_ERROR_NONE) return ret;' if (workspace_size > 0 and enable_taskqueue) else 'if (ret != RT_ERROR_NONE) return;' if (workspace_size > 0 and not enable_taskqueue) else ''}
+    {'if (ret != RT_ERROR_NONE) return ret;' if (workspace_size > 0 and defer_submission) else 'if (ret != RT_ERROR_NONE) return;' if (workspace_size > 0 and not defer_submission) else ''}
     struct __attribute__((packed)) {{
       {'void* ffts_addr __attribute__((aligned(8)));' if target_support_ffts else ''}
       {'void* syncBlockLock __attribute__((aligned(8)));' if not metadata.force_simt_only else ''}
@@ -912,7 +993,7 @@ static void _launch(const char* kernelName, const void* func, rtStream_t stream,
     }} args = {{
       {'static_cast<void*>(ffts_addr),' if target_support_ffts else ''}
       {('static_cast<void*>(syncBlockLock_ptr),' if lock_num > 0 else 'nullptr,') if not metadata.force_simt_only else ''}
-      {('static_cast<void*>(workspace_addr_ptr),' if workspace_size > 0 else 'nullptr,') if not metadata.force_simt_only else ''}
+      {((workspace_pointer + ',') if workspace_size > 0 else 'nullptr,') if not metadata.force_simt_only else ''}
       {(lambda _rt: (', '.join(_rt) + ',') if _rt else '')(
         [f'static_cast<{ty_to_cpp(ty)}>(arg{i})' for i, ty in signature.items() if i not in constants and ty != "constexpr"]
       )}
@@ -925,9 +1006,10 @@ static void _launch(const char* kernelName, const void* func, rtStream_t stream,
     {'void *&stream_ref = const_cast<void*&>(stream);' if enable_device_print else ''}
     {'cce::internal::DebugTunnel::Close(DTData, stream_ref);' if enable_device_print else ''}
     {cpp_msprof_call_after_launch}
-    {'return ret;' if enable_taskqueue else 'ret = rtStreamSynchronize(stream);'}
+    {retire_calls}
+    {'return ret;' if defer_submission else direct_launch_status}
    }};
-   {f'''{get_backend_func("async_launch", "launch_call") if enable_taskqueue else ''}'''}
+   {f'''{get_backend_func("async_launch", "launch_call", needs_owner) if defer_submission else ''}'''}
   return;
 }}
 
@@ -1017,7 +1099,12 @@ static PyObject* launch(PyObject* self, PyObject* args) {{
   // raise exception asap
   {newline.join(ptr_decls)}
   // FlagPrism: forward the optional pointer after all user arguments.
-  _launch(kernelName, function, stream, gridX, gridY, gridZ, tensorShapes, tensorKinds{', ' + ', '.join(internal_args_list) if len(internal_args_list) > 0 else ''}{debug_abi.call_argument});
+  try {{
+    _launch(kernelName, function, stream, gridX, gridY, gridZ, tensorShapes, tensorKinds{', ' + ', '.join(internal_args_list) if len(internal_args_list) > 0 else ''}{debug_abi.call_argument});
+  }} catch (const std::exception& error) {{
+    PyErr_SetString(PyExc_RuntimeError, error.what());
+    return NULL;
+  }}
   if (PyErr_Occurred()) {{
     return NULL;
   }}

@@ -152,7 +152,7 @@ _DTYPE_MAP = {
 # ---------------------------------------------------------------------------
 # Single Execution + Verification
 # ---------------------------------------------------------------------------
-def _run_once(BLOCK_N: int, dtype_str: str) -> None:
+def _run_once(BLOCK_N: int, dtype_str: str):
     """
     Execute kernel once and verify results.
 
@@ -175,7 +175,7 @@ def _run_once(BLOCK_N: int, dtype_str: str) -> None:
     C = torch.full((_NUM_C, BLOCK_N), 2, dtype=td, device=dev)
 
     grid = (2, 1)
-    _copy_matrix_kernel[grid](
+    compiled = _copy_matrix_kernel[grid](
         A_ptr=A,
         idx_ptr=idx,
         C_ptr=C,
@@ -196,6 +196,7 @@ def _run_once(BLOCK_N: int, dtype_str: str) -> None:
     assert torch.all(C[_HALF:] == one_val), (
         f"[dtype={dtype_str}, BLOCK_N={BLOCK_N}] "
         f"C[HALF:] should all be {one_val}, actual unique values: {C[_HALF:].unique().tolist()}")
+    return compiled
 
 
 @pytest.mark.parametrize("param_list", [
@@ -220,6 +221,48 @@ def test_discrete_overlap_mask(param_list):
     BLOCK_N, dtype_str = param_list
     for _ in range(10):
         _run_once(BLOCK_N, dtype_str)
+
+
+def test_sync_block_lock_only_outlives_allocator_churn():
+    """Lock-only lifetime: this kernel requests no workspace.
+
+    The launcher allocates only the sync-block lock, so the lock owner is
+    exercised without the workspace owner. Launches are queued without reading
+    their results, and between them the allocator is churned with buffers of
+    the lock's own size. If the lock were returned to the pool before the
+    device finished, a later churn buffer would overwrite it and the result
+    check would fail.
+    """
+    compiled = _run_once(32, 'float32')
+    metadata = compiled.metadata
+    assert getattr(metadata, "workspace_size", 0) == 0, "expected a lock-only launch"
+    lock_num = getattr(metadata, "lock_num", 0)
+    assert lock_num > 0, "kernel no longer requests the sync-block lock"
+
+    td = torch.float32
+    a_buffers, idx_buffers, outputs = [], [], []
+    for _ in range(16):
+        a = torch.zeros((_NUM_C, 32), dtype=td, device='npu')
+        a[_HALF:, :] = 1.0
+        idx = _make_idx('npu')
+        c = torch.full((_NUM_C, 32), 2.0, dtype=td, device='npu')
+        _copy_matrix_kernel[(2, 1)](
+            A_ptr=a, idx_ptr=idx, C_ptr=c,
+            idx_stride=idx.stride(0),
+            A_row_stride=a.stride(0), A_col_stride=a.stride(1),
+            C_row_stride=c.stride(0), C_col_stride=c.stride(1),
+            BLOCK_N=32, HALF=_HALF, enable_sync_block_lock=True,
+        )
+        a_buffers.append(a)
+        idx_buffers.append(idx)
+        outputs.append(c)
+        churn = torch.full((lock_num,), 3, dtype=torch.int64, device='npu')
+        del churn
+
+    torch.npu.synchronize()
+    for c in outputs:
+        assert torch.all(c[:_HALF] == 0.0), "lock block was recycled during the launch"
+        assert torch.all(c[_HALF:] == 1.0), "lock block was recycled during the launch"
 
 
 if __name__ == "__main__":
